@@ -204,8 +204,10 @@ def _merge(base: dict, overlay: dict) -> dict:
 def _pick_override(project: dict, summary: str, force_product: Optional[str]) -> Optional[dict]:
     overrides = project.get("overrides") or []
     if force_product:
+        want = force_product.strip().lower()
         for o in overrides:
-            if o.get("id") == force_product:
+            oid = o.get("id")
+            if oid is not None and str(oid).lower() == want:
                 return o
         raise ValueError(f"unknown product override id: {force_product}")
     text = summary or ""
