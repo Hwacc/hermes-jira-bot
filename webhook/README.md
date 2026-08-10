@@ -66,30 +66,37 @@ cloudflared tunnel --url http://127.0.0.1:8787
 ```bash
 # 一次性：登录、创建 tunnel、DNS 路由
 cloudflared tunnel login
-cloudflared tunnel create hermes-jira-webhook
-cloudflared tunnel route dns hermes-jira-webhook jira-hook.example.com
+cloudflared tunnel create hermes-jira
+cloudflared tunnel route dns hermes-jira jira-bot.example.com
 
 # config.yml 片段
 # tunnel: <TUNNEL_ID>
 # credentials-file: ...
 # ingress:
-#   - hostname: jira-hook.example.com
+#   - hostname: jira-bot.example.com
 #     service: http://127.0.0.1:8787
 #   - service: http_status:404
 
-cloudflared tunnel run hermes-jira-webhook
+cloudflared tunnel run hermes-jira
 ```
 
-**Gateway 自动拉起（可选）：** 安装脚本会把 `hooks/cloudflared-tunnel` 拷到 `$HERMES_HOME/hooks/`。Hermes `gateway:startup` 时幂等启动命名隧道（默认名 **`hermes-jira-webhook`**，与上文一致）。可用环境变量覆盖：
+**Gateway 自动拉起（推荐）：** 安装脚本会把 `hooks/cloudflared-tunnel` 拷到 `$HERMES_HOME/hooks/`。Hermes `gateway:startup` 时幂等启动：
+
+1. 命名隧道（默认名 **`hermes-jira`**，与本机 Cloudflare Tunnel 一致）
+2. `webhook/bitbucket_adapter.py`（`:8787`）
+
+可用环境变量覆盖：
 
 | 变量 | 说明 |
 |------|------|
-| `CLOUDFLARED_TUNNEL` | 隧道名（默认 `hermes-jira-webhook`） |
+| `CLOUDFLARED_TUNNEL` | 隧道名（默认 `hermes-jira`） |
 | `CLOUDFLARED_CONFIG` | `config.yml` 路径 |
-| `CLOUDFLARED_PID_FILE` | PID 文件（防重复拉起） |
+| `CLOUDFLARED_PID_FILE` | 隧道 PID 文件（防重复拉起） |
+| `ADAPTER_PID_FILE` | 适配层 PID 文件 |
 | `CLOUDFLARED_STARTUP_GRACE` | 启动后等待秒数再判定成功（默认 2） |
+| `JIRA_BOT_DIR` | hermes-jira-bot 仓库路径 |
 
-日志默认写在 PID 文件同目录的 `cloudflared-tunnel.log`。Hermes 无 `gateway:shutdown` 事件，故用 PID 存活检测做幂等，不在 shutdown 杀进程。
+日志：`cloudflared-tunnel.log` / `bitbucket-adapter.log`（与各自 PID 同目录）。Hook 会读 `$HERMES_HOME/.env` 补齐 `BITBUCKET_WEBHOOK_SECRET` 等。Hermes 无 `gateway:shutdown`，故用 PID 存活检测做幂等，不在 shutdown 杀进程。
 
 ### 4) Bitbucket 仓库 Webhook
 

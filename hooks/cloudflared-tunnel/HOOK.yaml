@@ -1,4 +1,4 @@
 name: cloudflared-tunnel
-description: "Idempotent cloudflared tunnel start on gateway:startup (default tunnel hermes-jira-webhook)"
+description: "Idempotent cloudflared tunnel + bitbucket adapter on gateway:startup (default tunnel hermes-jira)"
 events:
   - gateway:startup
