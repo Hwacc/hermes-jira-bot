@@ -50,6 +50,7 @@ triggers:
 | `BITBUCKET_USERNAME` / `BITBUCKET_APP_PASSWORD` | Bitbucket 建 PR |
 | 本机仓库根目录 `config/repos.json` | 从 template 复制 |
 | `claude` CLI | 默认 Agent；基建失败回退 Cursor。编排层用 `--strict-mcp-config` + `--disallowedTools mcp__*` + `--append-system-prompt` **禁用 MCP**（含 Atlassian/Jira）。若模型仍无视 Summary 索要票详情：自动强化 prompt 重试一次，再失败则回退 Cursor |
+| `repos.json` `monorepo_package` | 可选，相对 git 根的子包路径（如 `packages/overlay`）。命中后 Fix/Review prompt 聚焦该包；worktree/PR 仍在仓库根。缺省=整仓 |
 | `agent` / Cursor Agent CLI | 用户指定 `cursor` 时需要 |
 
 ## 交互（必须遵守）

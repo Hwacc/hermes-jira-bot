@@ -96,6 +96,23 @@ class ResolveResult:
     # Per-agent model prefs from repos.json, e.g. {"claude": "sonnet", "cursor": "grok"}
     models: dict = field(default_factory=dict)
     review: ReviewConfig = field(default_factory=ReviewConfig)
+    # Relative package dir under path (git root), e.g. "packages/overlay". None = whole repo.
+    monorepo_package: Optional[str] = None
+
+
+def normalize_monorepo_package(raw: Optional[str]) -> Optional[str]:
+    """Normalize relative package path; reject absolute / parent traversal."""
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("\\", "/")
+    if not s:
+        return None
+    if Path(s).is_absolute() or s.startswith("/"):
+        raise ValueError(f"monorepo_package must be relative to repo path: {raw!r}")
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"invalid monorepo_package: {raw!r}")
+    return "/".join(parts)
 
 
 def strip_leading_v(version: str) -> str:
@@ -265,6 +282,12 @@ def _resolve_branch_and_repo(
                 {str(k): str(v) for k, v in locked["models"].items() if v}
             )
             base["models"] = merged_models
+        # Package focus is product-specific: only take from override, never inherit
+        # project.default.monorepo_package (e.g. desktop) onto overlay.
+        if "monorepo_package" in locked:
+            base["monorepo_package"] = locked.get("monorepo_package")
+        else:
+            base.pop("monorepo_package", None)
 
     versions = scope.get("versions") or {}
     version_lines = scope.get("version_lines") or {}
@@ -356,6 +379,11 @@ def resolve(
 
     review = merge_review_config(project, override)
 
+    try:
+        monorepo_package = normalize_monorepo_package(fields.get("monorepo_package"))
+    except ValueError as e:
+        raise ValueError(f"incomplete resolve for {project_key}: {e}") from e
+
     return ResolveResult(
         project_key=project_key,
         product_id=product_id,
@@ -373,6 +401,7 @@ def resolve(
         matched_via=matched_via,
         models={str(k): str(v) for k, v in models.items() if v},
         review=review,
+        monorepo_package=monorepo_package,
     )
 
 

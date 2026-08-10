@@ -36,6 +36,7 @@ from repos_resolve import (  # noqa: E402
     ResolveResult,
     ReviewConfig,
     load_repos,
+    normalize_monorepo_package,
     project_key_from_issue,
     resolve,
 )
@@ -638,16 +639,40 @@ CLAUDE_NO_JIRA_MCP_SYSTEM = (
 )
 
 
+def resolve_monorepo_package_dir(
+    wt: Path, monorepo_package: Optional[str]
+) -> Optional[Path]:
+    """Resolve package dir under worktree; None if unset. Raises if missing/invalid."""
+    pkg = normalize_monorepo_package(monorepo_package)
+    if not pkg:
+        return None
+    root = wt.resolve()
+    target = (wt / pkg).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as e:
+        raise RuntimeError(
+            f"monorepo_package {pkg!r} escapes worktree root {root}"
+        ) from e
+    if not target.is_dir():
+        raise RuntimeError(
+            f"monorepo_package not found under worktree: {pkg} ({target})"
+        )
+    return target
+
+
 def build_prompt(
     issue: dict,
     local_attachments: Optional[list[dict]] = None,
     declined: Optional[dict] = None,
     review_fail: Optional[dict] = None,
+    monorepo_package: Optional[str] = None,
 ) -> str:
     """Build Fix Agent prompt. Summary is authoritative when description is empty."""
     key = issue["key"]
     summary = (issue.get("summary") or "").strip()
     desc = truncate_description(issue.get("description") or "")
+    pkg = normalize_monorepo_package(monorepo_package)
 
     # Lead with the bug text so models cannot skim past it into "need Jira MCP".
     lines = [
@@ -671,6 +696,14 @@ def build_prompt(
     else:
         lines += [
             "Description: (empty in Jira — rely on the Summary and any screenshot attachments below.)",
+            "",
+        ]
+
+    if pkg:
+        lines += [
+            f"Monorepo focus package: {pkg}",
+            f"- Prefer edits under `{pkg}/` (and shared packages only if required).",
+            f"- Do NOT modify sibling app packages unless the Summary clearly requires it.",
             "",
         ]
 
@@ -736,11 +769,13 @@ def build_review_prompt(
     wt: Path,
     base_ref: str,
     local_attachments: Optional[list[dict]] = None,
+    monorepo_package: Optional[str] = None,
 ) -> str:
     """Build Review Gate prompt: ticket context + image attachments + diff."""
     key = issue["key"]
     summary = (issue.get("summary") or "").strip()
     desc = truncate_description(issue.get("description") or "")
+    pkg = normalize_monorepo_package(monorepo_package)
 
     try:
         diff = git(wt, "diff", f"{base_ref}...HEAD")
@@ -776,6 +811,13 @@ def build_review_prompt(
         lines += ["Description:", desc, ""]
     else:
         lines += ["Description: (empty in Jira)", ""]
+
+    if pkg:
+        lines += [
+            f"Expected monorepo focus package: {pkg}",
+            f"- Prefer changes under `{pkg}/`; flag unrelated sibling-package edits.",
+            "",
+        ]
 
     imgs = image_attachments(local_attachments)
     if imgs:
@@ -1131,6 +1173,7 @@ def run_review_gate(
     wt: Path,
     base_ref: str,
     local_attachments: Optional[list[dict]],
+    monorepo_package: Optional[str] = None,
 ) -> dict:
     """Run Review Gate. Returns result dict; raises on FAIL / rejectable infra."""
     if not cfg.enabled:
@@ -1140,7 +1183,13 @@ def run_review_gate(
         cfg.agent, cli_model=cfg.model, models_cfg={}
     )
     timeout = int(cfg.timeout_minutes) * 60
-    prompt = build_review_prompt(issue, wt, base_ref, local_attachments)
+    prompt = build_review_prompt(
+        issue,
+        wt,
+        base_ref,
+        local_attachments,
+        monorepo_package=monorepo_package,
+    )
     key = issue["key"]
     review_log = ""
     extract_log = ""
@@ -1149,7 +1198,12 @@ def run_review_gate(
 
     try:
         used_agent, proc = run_agent(
-            cfg.agent, wt, prompt, timeout, model=review_model
+            cfg.agent,
+            wt,
+            prompt,
+            timeout,
+            model=review_model,
+            monorepo_package=monorepo_package,
         )
         review_log = save_agent_log(
             key,
@@ -1408,7 +1462,11 @@ def resolve_model_id(
 
 
 def run_claude(
-    wt: Path, prompt: str, timeout: int, model: Optional[str] = None
+    wt: Path,
+    prompt: str,
+    timeout: int,
+    model: Optional[str] = None,
+    monorepo_package: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     """Run Claude Code for Fix/Review.
 
@@ -1438,6 +1496,9 @@ def run_claude(
         "--output-format",
         "json",
     ]
+    pkg_dir = resolve_monorepo_package_dir(wt, monorepo_package)
+    if pkg_dir is not None and pkg_dir.resolve() != wt.resolve():
+        cmd.extend(["--add-dir", str(pkg_dir)])
     if model:
         cmd.extend(["--model", model])
     cmd.append(prompt)
@@ -1448,11 +1509,17 @@ def run_claude(
 
 
 def run_cursor(
-    wt: Path, prompt: str, timeout: int, model: Optional[str] = None
+    wt: Path,
+    prompt: str,
+    timeout: int,
+    model: Optional[str] = None,
+    monorepo_package: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     exe = which_agent("cursor")
     if not exe:
         raise InfraFailure("cursor agent CLI not found on PATH")
+    # Keep cwd at worktree root so git commit works; package focus is in the prompt.
+    _ = monorepo_package
     cmd = [exe, "-p", "-f", "--output-format", "json"]
     if model:
         cmd.extend(["--model", model])
@@ -1469,10 +1536,15 @@ def run_agent(
     prompt: str,
     timeout: int,
     model: Optional[str] = None,
+    monorepo_package: Optional[str] = None,
 ) -> tuple[str, subprocess.CompletedProcess]:
     if agent == "cursor":
-        return "cursor", run_cursor(wt, prompt, timeout, model=model)
-    return "claude", run_claude(wt, prompt, timeout, model=model)
+        return "cursor", run_cursor(
+            wt, prompt, timeout, model=model, monorepo_package=monorepo_package
+        )
+    return "claude", run_claude(
+        wt, prompt, timeout, model=model, monorepo_package=monorepo_package
+    )
 
 
 def classify_agent_result(proc: subprocess.CompletedProcess) -> None:
@@ -1930,6 +2002,8 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
             f"model={target.review.model or '(default)'} "
             f"on_infra_fail={target.review.on_infra_fail}"
         )
+    if target.monorepo_package:
+        warnings.append(f"monorepo_package: {target.monorepo_package}")
 
     plan = {
         "key": key,
@@ -1974,15 +2048,27 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
 
     try:
         wt_path, base_ref = prepare_worktree(repo, key, target.branch, wt_root)
+        # Validate package exists in this worktree (git root stays wt_path)
+        resolve_monorepo_package_dir(wt_path, target.monorepo_package)
         local_atts = download_attachments(wt_path, att_meta)
         prompt = build_prompt(
-            issue, local_atts, declined=declined, review_fail=review_fail
+            issue,
+            local_atts,
+            declined=declined,
+            review_fail=review_fail,
+            monorepo_package=target.monorepo_package,
         )
+        pkg = target.monorepo_package
 
         if not args.skip_agent:
             try:
                 used_agent, agent_proc = run_agent(
-                    target.agent, wt_path, prompt, args.timeout, model=used_model
+                    target.agent,
+                    wt_path,
+                    prompt,
+                    args.timeout,
+                    model=used_model,
+                    monorepo_package=pkg,
                 )
                 agent_log = save_agent_log(
                     key, agent_proc, used_agent, prompt=prompt, model=used_model
@@ -1997,7 +2083,12 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
                     "cursor", cli_model=None, models_cfg=target.models
                 )
                 used_agent, agent_proc = run_agent(
-                    "cursor", wt_path, prompt, args.timeout, model=used_model
+                    "cursor",
+                    wt_path,
+                    prompt,
+                    args.timeout,
+                    model=used_model,
+                    monorepo_package=pkg,
                 )
                 agent_log = save_agent_log(
                     key, agent_proc, used_agent, prompt=prompt, model=used_model
@@ -2012,7 +2103,12 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
                 )
                 nudge = build_ticket_nudge_prompt(issue, prompt)
                 used_agent, agent_proc = run_agent(
-                    used_agent, wt_path, nudge, args.timeout, model=used_model
+                    used_agent,
+                    wt_path,
+                    nudge,
+                    args.timeout,
+                    model=used_model,
+                    monorepo_package=pkg,
                 )
                 agent_log = save_agent_log(
                     key, agent_proc, used_agent, prompt=nudge, model=used_model
@@ -2031,7 +2127,12 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
                 )
                 nudge = build_ticket_nudge_prompt(issue, prompt)
                 used_agent, agent_proc = run_agent(
-                    "cursor", wt_path, nudge, args.timeout, model=used_model
+                    "cursor",
+                    wt_path,
+                    nudge,
+                    args.timeout,
+                    model=used_model,
+                    monorepo_package=pkg,
                 )
                 agent_log = save_agent_log(
                     key, agent_proc, used_agent, prompt=nudge, model=used_model
@@ -2070,6 +2171,7 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
             wt=wt_path,
             base_ref=base_ref,
             local_attachments=local_atts,
+            monorepo_package=pkg,
         )
         if review_info.get("infra_fail"):
             err = review_info.get("error") or "unknown review infra error"
