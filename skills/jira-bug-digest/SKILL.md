@@ -85,3 +85,8 @@ HTML 报表示例：https://master.hermes-jira-bot.pages.dev
 - 脚本自包含在 `scripts/` 目录
 - HTML 模板内嵌，无外部依赖
 - Cloudflare Pages 项目名：`hermes-jira-bot`
+
+## Pitfalls
+
+- **wrangler 部署超时**：`jira_report.py` 的 `deploy_to_pages()` 中 `npx wrangler pages deploy` 首次运行时 npx 冷启动 + wrangler 版本检查可能超过 60 秒，导致 `subprocess.TimeoutExpired` 而整个 cron 失败。已修复为 `timeout=180`。若再次超时，可手动重跑部署：`npx.cmd wrangler pages deploy "$(cygpath -w "$TEMP/jira-pages-deploy")" --project-name=hermes-jira-bot --commit-dirty=true`（注意必须用 Windows 原生路径，`$TEMP` 传给 npx.cmd 会被 MSYS 转成 `C:\tmp` 报 ENOENT）。
+- **部署输出 0 files 属正常**：`✨ Success! Uploaded 0 files (1 already uploaded)` 表示文件哈希未变或已上传，部署仍成功，以 `Deployment complete!` 为准。
