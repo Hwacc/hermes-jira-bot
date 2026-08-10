@@ -628,6 +628,16 @@ def image_attachments(local_attachments: Optional[list[dict]]) -> list[dict]:
     return [a for a in (local_attachments or []) if a.get("path") and is_image_attachment(a)]
 
 
+# Injected via --append-system-prompt so models cannot "forget" MCP is intentionally off.
+CLAUDE_NO_JIRA_MCP_SYSTEM = (
+    "Orchestrator already injected the full Jira Summary/Description into the user message. "
+    "There is intentionally NO Jira/Atlassian MCP in this session — do not look for one. "
+    "Never ask the user to paste ticket details. Never claim the ticket is missing or inaccessible. "
+    "Treat the user-message Summary/Description/attachments as complete. "
+    "Implement a minimal code fix and git commit; asking for Jira access is a failure."
+)
+
+
 def build_prompt(
     issue: dict,
     local_attachments: Optional[list[dict]] = None,
@@ -639,13 +649,18 @@ def build_prompt(
     summary = (issue.get("summary") or "").strip()
     desc = truncate_description(issue.get("description") or "")
 
+    # Lead with the bug text so models cannot skim past it into "need Jira MCP".
     lines = [
         f"Fix Bug {key}",
         "",
+        f"BUG TO FIX (complete — do not ask for Jira): {summary}",
+        "",
         "IMPORTANT — ticket context is ALREADY provided below by the orchestrator:",
         "- Do NOT call Jira / Atlassian MCP (or any remote ticket API).",
+        "- MCP is disabled on purpose; lack of Jira MCP is NOT a blocker.",
         "- Do NOT ask the user to paste Summary/Description/steps.",
         "- Do NOT refuse for lack of MCP or ticket access — use the fields below only.",
+        "- Do NOT claim you cannot access the ticket — the Summary below IS the ticket.",
         "- If Description is empty, fix from Summary (+ attachments if listed).",
         "",
         f"Summary (primary source of truth): {summary}",
@@ -749,7 +764,9 @@ def build_review_prompt(
         "You are a REVIEWER only:",
         "- Do NOT edit files, git commit, push, or open a pull request.",
         "- Do NOT call Jira / Atlassian MCP (or any remote ticket API).",
+        "- MCP is disabled on purpose; lack of Jira MCP is NOT a blocker.",
         "- Do NOT ask the user for ticket details — use the fields and diff below.",
+        "- Do NOT claim you cannot access the ticket — Summary/Description below ARE the ticket.",
         "- Judge whether the diff reasonably fixes the bug with minimal unrelated changes.",
         "",
         f"Summary: {summary}",
@@ -1252,16 +1269,47 @@ def extract_agent_result_text(proc: Optional[subprocess.CompletedProcess]) -> st
 
 
 _ASKING_FOR_TICKET_RE = re.compile(
-    r"(paste the .{0,60}ticket|share the .{0,60}ticket|"
+    r"("
+    r"paste the [\s\S]{0,80}ticket|share the [\s\S]{0,80}ticket|"
     r"no way to pull the ticket|ticket details\??|"
-    r"Jira/Atlassian MCP|Atlassian MCP|"
-    r"Could you (share|paste).{0,100}(Summary|ticket|Description))",
+    r"can'?t access (the )?Jira|cannot access (the )?Jira|"
+    r"don'?t have (a )?Jira|do not have (a )?Jira|"
+    r"no Jira/Atlassian MCP|Jira/Atlassian MCP|Atlassian MCP|"
+    r"need (the )?ticket details|"
+    r"need (you to )?(paste|share)[\s\S]{0,40}(Summary|ticket|Description)|"
+    r"Could you (share|paste)[\s\S]{0,200}(Summary|ticket|Description)|"
+    r"if there'?s a Jira MCP|connect( through)? (a )?Jira MCP"
+    r")",
     re.I,
 )
 
 
 def agent_asked_for_ticket_details(text: str) -> bool:
     return bool(text and _ASKING_FOR_TICKET_RE.search(text))
+
+
+def build_ticket_nudge_prompt(issue: dict, base_prompt: str) -> str:
+    """Reinforced follow-up when the agent ignored Summary and asked for Jira."""
+    key = issue["key"]
+    summary = (issue.get("summary") or "").strip()
+    desc = truncate_description(issue.get("description") or "")
+    parts = [
+        "STOP. You already have the full bug description. Do NOT ask for Jira or MCP.",
+        f"Ticket {key} Summary (authoritative): {summary}",
+    ]
+    if desc:
+        parts += ["Description:", desc]
+    else:
+        parts.append("Description is empty in Jira — fix from the Summary only.")
+    parts += [
+        f"Search the repo for code matching this bug, implement a minimal fix, "
+        f"git add + commit (message must include {key}), then stop.",
+        "Asking again for ticket details is a FAILURE.",
+        "",
+        "----- original task (still applies) -----",
+        base_prompt,
+    ]
+    return "\n".join(parts)
 
 
 def save_agent_log(
@@ -1384,6 +1432,9 @@ def run_claude(
         "--strict-mcp-config",
         "--disallowedTools",
         "mcp__*",
+        # System-level reminder: models still verbalize "need Jira" even with MCP=NONE
+        "--append-system-prompt",
+        CLAUDE_NO_JIRA_MCP_SYSTEM,
         "--output-format",
         "json",
     ]
@@ -1955,9 +2006,44 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
 
             reply = extract_agent_result_text(agent_proc)
             if agent_asked_for_ticket_details(reply):
+                # Model ignored Summary despite MCP already disabled — reinforce once.
+                warnings.append(
+                    "agent_asked_for_ticket_details: retrying with reinforced prompt"
+                )
+                nudge = build_ticket_nudge_prompt(issue, prompt)
+                used_agent, agent_proc = run_agent(
+                    used_agent, wt_path, nudge, args.timeout, model=used_model
+                )
+                agent_log = save_agent_log(
+                    key, agent_proc, used_agent, prompt=nudge, model=used_model
+                )
+                classify_agent_result(agent_proc)
+                reply = extract_agent_result_text(agent_proc)
+
+            if agent_asked_for_ticket_details(reply) and used_agent == "claude":
+                # Still asking → switch to Cursor (usually does not chase Jira MCP).
+                warnings.append(
+                    "agent_asked_for_ticket_details: falling back to cursor"
+                )
+                used_agent = "cursor"
+                used_model = resolve_model_id(
+                    "cursor", cli_model=None, models_cfg=target.models
+                )
+                nudge = build_ticket_nudge_prompt(issue, prompt)
+                used_agent, agent_proc = run_agent(
+                    "cursor", wt_path, nudge, args.timeout, model=used_model
+                )
+                agent_log = save_agent_log(
+                    key, agent_proc, used_agent, prompt=nudge, model=used_model
+                )
+                classify_agent_result(agent_proc)
+                reply = extract_agent_result_text(agent_proc)
+
+            if agent_asked_for_ticket_details(reply):
                 raise BusinessFailure(
                     "agent asked for ticket details / tried Jira MCP instead of using "
-                    "the Summary/Description already in the prompt. "
+                    "the Summary/Description already in the prompt "
+                    "(MCP is CLI-disabled; model ignored provided fields). "
                     f"Agent reply (truncated): {reply[:500]}"
                 )
 

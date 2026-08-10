@@ -49,7 +49,7 @@ triggers:
 | `JIRA_USER_EMAIL` / `JIRA_API_TOKEN` / `JIRA_CLOUD_ID` | 读票 + 评论 |
 | `BITBUCKET_USERNAME` / `BITBUCKET_APP_PASSWORD` | Bitbucket 建 PR |
 | 本机仓库根目录 `config/repos.json` | 从 template 复制 |
-| `claude` CLI | 默认 Agent；基建失败回退 Cursor。编排层用 `--strict-mcp-config` + `--disallowedTools mcp__*` **禁用 MCP**（含 Atlassian/Jira），避免 Fix 去查票 |
+| `claude` CLI | 默认 Agent；基建失败回退 Cursor。编排层用 `--strict-mcp-config` + `--disallowedTools mcp__*` + `--append-system-prompt` **禁用 MCP**（含 Atlassian/Jira）。若模型仍无视 Summary 索要票详情：自动强化 prompt 重试一次，再失败则回退 Cursor |
 | `agent` / Cursor Agent CLI | 用户指定 `cursor` 时需要 |
 
 ## 交互（必须遵守）
