@@ -10,7 +10,7 @@ triggers:
   - "bitbucket_pr_rejected"
 ---
 
-# Jira Bug 自动修复（编号 + 批量串行）
+# Jira Bug 自动修复（编号 + 逐一执行）
 
 当用户发送以下任一形式时执行本 skill：
 
@@ -18,6 +18,7 @@ triggers:
 - `/fix 1` / `/fix 1 2` / `/fix 1,2`（依赖上一轮 `/jira-analyze` 的编号 session，TTL 30 分钟）
 - 用户**只回复** `1` / `1,2` / `1 2`（无其它文字）→ 同等视为 `/fix` 编号
 - 末尾可加产品线：`/fix CG-xxx overlay` 或 `/fix 1 overlay`
+- **逐一执行，不要批量**：多 KEY 时**逐个**调用脚本（一次一个 KEY），不要一次传多个 KEY（见 Pitfalls #1）
 - **指定 Fix Agent（单次，不改默认）**：自然语言或命令末尾带上即可  
   - 「修复 CG-xxx 使用 cursor」「/fix CG-xxx 用 cursor」「/fix 1 cursor」  
   - 「使用 claude」同理  
@@ -65,11 +66,14 @@ python "{skillDir}/scripts/jira_fix.py" <targets...> [--agent cursor|claude] [--
 
 把 JSON 里的 `message_qq` 发给用户（例如 `🔧 已开始修复 CG-20926（agent=cursor）（model=grok）（review=on）…`）。
 
-2. **再**跑全流程（可多 KEY，脚本内严格串行）：
+2. **再**跑全流程。**多 KEY 时必须逐一跑**（一次传一个 KEY），等上一个完成后再跑下一个：
 
+```bash
+python "{skillDir}/scripts/jira_fix.py" CG-20926            # 先跑第一个
+python "{skillDir}/scripts/jira_fix.py" CG-20927            # 完成后再跑下一个
 ```
-python "{skillDir}/scripts/jira_fix.py" <targets...> [--agent cursor|claude] [--model opus|sonnet|fable|composer|grok] [--review|--no-review]
-```
+
+不要一次传多个 KEY（`jira_fix.py 1 2 3`）——脚本内串行在长时间运行中容易卡死（见 Pitfalls #1）。
 
 示例：
 
@@ -100,7 +104,7 @@ python "{skillDir}/scripts/jira_fix.py" CG-20926 --dry-run
 
 ## 脚本职责（单票循环）
 
-worktree `fix/<KEY>` → 下载 Jira 附件到 `.jira-fix-attachments/`（不入 commit）→ Fix agent → 校验 commit（无 commit 时编排层可兜底）→ 可选 lint/test → **Review Gate**（若开启）→ PASS 后 push → PR → Jira 评论。  
+worktree `fix/<KEY>` → 下载 Jira 附件到 `.jira-fix-attachments/`（不入 commit）→ Fix agent → 校验 commit（无 commit 时编排层可兜底；有 commit 但 message 缺 KEY 时自动 amend tip）→ 可选 lint/test → **Review Gate**（若开启）→ PASS 后 push → PR → Jira 评论。  
 失败时 JSON 含 `agent_log` / `review.review_log`（含完整 prompt）。Review FAIL 或 infra reject 时**不 push、不建 PR**；FAIL 时 Jira 评论含短摘要 + `[Hermes Review Fail]` 机器块，供下次 `/fix` 回灌。
 
 **Bitbucket PR 韧性：** 建 PR 前先查是否已有 `OPEN` 同源分支 PR（幂等）；超时/断连/5xx 指数退避重试（默认 3 次）。若 **push 已成功** 但 PR 仍失败：`ok=false` + `partial=true` + `pushed=true`，Jira/QQ 发 ⚠️（含分支名与错误），**不要**当成整票修复失败而丢掉远端分支。
@@ -109,6 +113,24 @@ worktree `fix/<KEY>` → 下载 Jira 附件到 `.jira-fix-attachments/`（不入
 
 不要手动换 Agent 重试（脚本已处理基建回退）。直接转发 `message_qq`。  
 若见「已 push，PR 失败」：告知用户分支已在远端，可手动建 PR 或稍后重跑 `/fix`（会复用已有 OPEN PR）。
+
+## Pitfalls（2026-08 实战记录）
+
+1. **批量跑会卡死**：一次传多个 KEY（如 `jira_fix.py 1 2 3 4`）在长时间串行中会卡住（python 进程无子进程、无网络活动、CPU 不动，但也不退出；Claude 已完成但 push/PR 阶段挂起）。**多票必须逐一跑**，每票完成后确认 ok 再跑下一票。
+2. **worktree/分支残留冲突**：上一次失败（或中断）会留下 `fix/<KEY>` 分支和 worktree，重跑时报 `a branch named 'fix/<KEY>' already exists`。清理方法：
+   ```bash
+   cd <repo> && git worktree remove <wt路径> --force
+   git branch -D fix/<KEY> && git worktree prune
+   ```
+   （worktree 在 `Temp/jira-fix-wt-*/` 下，用 `git worktree list` 找。）
+3. **中断后丢失修复成果**：批量脚本被 kill 后，已完成的 worktree 会被清理、远端无分支，Claude 的 commit 丢失。若 agent 日志（`Temp/jira-fix-agent-logs/<KEY>-*.log`）显示 `subtype: success` 且 worktree 仍在 → 手动 `git push` + 建 PR + Jira 评论接管收尾。
+4. **repos.json 双副本陷阱（本机 Windows 实测 2026-09）**：机器上存在两份 repos.json——仓库版 `C:\my-workspace\hermes-jira-bot\config\repos.json`（gitignore，用户日常编辑）与运行时版 `%HERMES_HOME%\config\repos.json`。Hermes 执行 AppData skill 副本时 `find_repos_path()` 的 `parents[3]` = hermes 主目录 → **命中 HERMES_HOME\config\repos.json，不是仓库版**；只改仓库版不会生效（事故：旧快照 review=true 覆盖新配置，表现为 /fix 行为与 repos.json 不符）。**已用 hardlink 统一**（原生 symlink 需管理员/开发者模式，无权限回退 hardlink）：
+   ```bash
+   APP='C:\Users\chuancheng.hua\AppData\Local\hermes\config\repos.json'
+   REPO='C:\my-workspace\hermes-jira-bot\config\repos.json'
+   rm -f "$APP" && ln "$REPO" "$APP"   # 断链后重跑即可
+   ```
+   验证：`python -c "import os;print(os.path.samefile(r'C:\Users\chuancheng.hua\AppData\Local\hermes\config\repos.json', r'C:\my-workspace\hermes-jira-bot\config\repos.json'))"` → True。统一后 repos.json **无缓存、每次运行重新读盘** → 只编辑仓库版，下次 /fix 实时生效。⚠️ hardlink 在编辑器「temp+rename」保存或 git 整文件替换时静默断链，断后重跑 `ln`；想更稳可开 Windows 开发者模式换 symlink。
 
 ## Bitbucket PR 合入 / 拒绝（webhook → Hermes）
 
