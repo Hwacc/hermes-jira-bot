@@ -566,20 +566,56 @@ def ensure_commit_after_agent(wt: Path, key: str, base_ref: str) -> Optional[str
     return msg
 
 
+def _commit_subjects(wt: Path, base_ref: str) -> list[str]:
+    commits = git(wt, "log", f"{base_ref}..HEAD", "--pretty=%H%x09%s", check=False)
+    msgs: list[str] = []
+    for line in (commits or "").splitlines():
+        parts = line.split("\t", 1)
+        msgs.append(parts[1] if len(parts) > 1 else parts[0])
+    return msgs
+
+
+def ensure_ticket_key_in_commits(wt: Path, key: str, base_ref: str) -> Optional[str]:
+    """If commits exist but none mention KEY, amend tip message to include it.
+
+    Returns note describing the amend; None if already compliant or nothing to do.
+    """
+    msgs = _commit_subjects(wt, base_ref)
+    if not msgs:
+        return None
+    if any(key in m for m in msgs):
+        return None
+
+    tip_subject = git(wt, "log", "-1", "--pretty=%s")
+    old = (tip_subject or "").strip() or "(no subject)"
+    # Keep original wording; only ensure KEY is present for Bitbucket/Jira tracing.
+    if old.lower().startswith("fix:"):
+        new_msg = f"fix: {key} - {old[4:].strip()}"
+    else:
+        new_msg = f"fix: {key} - {old}"
+
+    r = run(
+        ["git", "commit", "--amend", "--no-verify", "-m", new_msg],
+        cwd=wt,
+    )
+    if r.returncode != 0:
+        err = ((r.stderr or "") + (r.stdout or ""))[:400]
+        raise BusinessFailure(
+            f"orchestrator amend tip for ticket key {key} failed: {err}"
+        )
+    return f"amended tip commit message to include {key}: {new_msg!r}"
+
+
 def validate_commit(wt: Path, key: str, base_ref: str) -> dict:
     branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD")
     expect = f"{FIX_BRANCH_PREFIX}{key}"
     if branch != expect:
         raise BusinessFailure(f"branch is {branch!r}, expected {expect!r}")
 
-    commits = git(wt, "log", f"{base_ref}..HEAD", "--pretty=%H%x09%s")
-    if not commits.strip():
+    msgs = _commit_subjects(wt, base_ref)
+    if not msgs:
         raise BusinessFailure("no new commits on fix branch")
 
-    msgs = []
-    for line in commits.splitlines():
-        parts = line.split("\t", 1)
-        msgs.append(parts[1] if len(parts) > 1 else parts[0])
     if not any(key in m for m in msgs):
         raise BusinessFailure(f"no commit message contains ticket key {key}")
 
@@ -2149,6 +2185,9 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
                 )
 
         auto_commit = ensure_commit_after_agent(wt_path, key, base_ref)
+        amended_msg = ensure_ticket_key_in_commits(wt_path, key, base_ref)
+        if amended_msg:
+            warnings.append(f"commit_message_amended: {amended_msg}")
         try:
             validate_info = validate_commit(wt_path, key, base_ref)
         except BusinessFailure as e:
@@ -2161,6 +2200,8 @@ def orchestrate(args: argparse.Namespace, issue_key: Optional[str] = None) -> di
             raise
         if auto_commit:
             validate_info["orchestrator_commit"] = auto_commit
+        if amended_msg:
+            validate_info["orchestrator_amend_message"] = amended_msg
         run_gate_cmd(wt_path, "lint", target.lint or "")
         run_gate_cmd(wt_path, "test", target.test or "")
 
