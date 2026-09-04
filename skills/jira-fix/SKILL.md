@@ -132,6 +132,7 @@ worktree `fix/<KEY>` → 下载 Jira 附件到 `.jira-fix-attachments/`（不入
    ```
    验证：`python -c "import os;print(os.path.samefile(r'C:\Users\chuancheng.hua\AppData\Local\hermes\config\repos.json', r'C:\my-workspace\hermes-jira-bot\config\repos.json'))"` → True。统一后 repos.json **无缓存、每次运行重新读盘** → 只编辑仓库版，下次 /fix 实时生效。⚠️ hardlink 在编辑器「temp+rename」保存或 git 整文件替换时静默断链，断后重跑 `ln`；想更稳可开 Windows 开发者模式换 symlink。
 5. **`default.monorepo_package` 会继承污染 version_lines 票（2026-09 CG-21066 事故）**：repos_resolve 里 `base = _merge(project_defaults, default)`，无 override 票命中 `version_lines`（如 11.x → cortex10-frontend 传统仓库，无 packages/ 目录）后仍保留 base 的 `monorepo_package: packages/desktop` → 脚本建 worktree 后找不到该目录直接失败（agent 未启动、无 push）。**`monorepo_package` 只能放精确位置**：`versions."12.0"` 精确版本条目（12.x monorepo）或 product override（overlay 自带），**不要放 `CG.default`**。修复：从 default 移除该字段；version_lines 票恢复全仓修复。诊断方法：`python skills/jira-fix/scripts/repos_resolve.py CG --version "V11.12 Public Release"` 看 `monorepo_package` 是否应为 null。
+6. **declined 中文反馈歧义 → 先人工确认方向，勿盲目重跑 agent（2026-09 CG-21066 实测）**：declined reason「不显示灰底是指`不要显示灰底`」是同义反复句式，sonnet 首次 + opus 注入 reason 重修**两次都跑反方向**（都理解成"补灰底"，实际 reviewer 要"移除/覆盖灰底"），opus 一次白烧 $3.65。**规则**：declined reason 语义含糊/同义反复时，先向用户给出 A/B 方向确认（如「加样式 vs 移除样式」），确认后再动手；CSS 类简单改动直接**手动精准修复**（读 SCSS 找 specificity 泄漏点，比 agent 便宜可靠），不必重跑 agent。**Bitbucket Cloud 无 reopen declined PR 端点**（`POST /pullrequests/{id}/reopen` → Resource not found）→ force push 同分支后需**新建 PR**（同源分支可重复建）。
 
 ## Bitbucket PR 合入 / 拒绝（webhook → Hermes）
 
