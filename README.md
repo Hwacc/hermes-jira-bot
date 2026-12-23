@@ -1,3 +1,6 @@
+> [!WARNING]
+> **已归档（2026-12-23）**：Hermes 已下线，本仓库仅保留作历史参考，不再维护。最新实现见 [Hwacc/pi-jira-bot](https://github.com/Hwacc/pi-jira-bot)。
+
 # 🧭 Hermes Jira Bot
 
 > 基于 [Hermes Agent](https://github.com/NousResearch/hermes-agent) 的 Jira 自动化助手。  
